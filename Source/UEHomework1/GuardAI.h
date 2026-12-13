@@ -8,6 +8,8 @@
 #include "Perception/AIPerceptionTypes.h"
 #include "GuardAI.generated.h"
 
+class UBlendSpace;
+class UMaterialInstanceDynamic;
 class UTextRenderComponent;
 
 UCLASS()
@@ -17,9 +19,24 @@ class UEHOMEWORK1_API AGuardCharacter : public ACharacter
 
 public:
     AGuardCharacter();
+    virtual void BeginPlay() override;
+    virtual void Tick(float DeltaSeconds) override;
+    void Burn(float DeltaSeconds);
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ghost")
+    float Health = 100.0f;
 
     UPROPERTY(VisibleAnywhere)
     UTextRenderComponent* StateLabel;
+
+private:
+    UPROPERTY()
+    UBlendSpace* MovementAnimation;
+
+    UPROPERTY()
+    UMaterialInstanceDynamic* GhostMaterial;
+
+    float Dissolve = 0.0f;
 };
 
 UCLASS()

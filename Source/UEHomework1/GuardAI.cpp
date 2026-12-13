@@ -1,6 +1,8 @@
 #include "GuardAI.h"
 
-#include "Animation/AnimInstance.h"
+#include "HomeworkCharacter.h"
+#include "Animation/AnimSingleNodeInstance.h"
+#include "Animation/BlendSpace.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BehaviorTreeComponent.h"
 #include "BehaviorTree/BlackboardComponent.h"
@@ -12,6 +14,7 @@
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "NavigationSystem.h"
 #include "Perception/AIPerceptionComponent.h"
 #include "Perception/AISenseConfig_Hearing.h"
@@ -19,6 +22,7 @@
 
 AGuardCharacter::AGuardCharacter()
 {
+    PrimaryActorTick.bCanEverTick = true;
     AIControllerClass = AGuardController::StaticClass();
     AutoPossessAI = EAutoPossessAI::PlacedInWorldOrSpawned;
     bUseControllerRotationYaw = false;
@@ -29,19 +33,75 @@ AGuardCharacter::AGuardCharacter()
 
     static ConstructorHelpers::FObjectFinder<USkeletalMesh> Mesh(
         TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple"));
-    static ConstructorHelpers::FClassFinder<UAnimInstance> Animation(
-        TEXT("/Game/Characters/Mannequins/Anims/Unarmed/ABP_Unarmed"));
+    static ConstructorHelpers::FObjectFinder<UBlendSpace> Movement(
+        TEXT("/Game/Characters/Mannequins/Anims/Unarmed/BS_Idle_Walk_Run"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Ghost(TEXT("/Game/Materials/M_Ghost"));
+    MovementAnimation = Movement.Object;
     GetMesh()->SetSkeletalMesh(Mesh.Object);
     GetMesh()->SetRelativeLocationAndRotation(FVector(0, 0, -96), FRotator(0, -90, 0));
-    GetMesh()->SetAnimInstanceClass(Animation.Class);
+    GetMesh()->SetCastShadow(false);
+    for (int32 Slot = 0; Slot < GetMesh()->GetNumMaterials(); ++Slot)
+    {
+        GetMesh()->SetMaterial(Slot, Ghost.Object);
+    }
 
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Label(TEXT("/Engine/EngineMaterials/UnlitText"));
     StateLabel = CreateDefaultSubobject<UTextRenderComponent>(TEXT("StateLabel"));
+    StateLabel->SetTextMaterial(Label.Object);
     StateLabel->SetupAttachment(GetRootComponent());
     StateLabel->SetRelativeLocation(FVector(0, 0, 130));
     StateLabel->SetHorizontalAlignment(EHTA_Center);
     StateLabel->SetWorldSize(24.0f);
     StateLabel->SetText(FText::FromString(TEXT("PATROL")));
     StateLabel->SetTextRenderColor(FColor::Green);
+}
+
+void AGuardCharacter::BeginPlay()
+{
+    Super::BeginPlay();
+    GetMesh()->PlayAnimation(MovementAnimation, true);
+    GhostMaterial = GetMesh()->CreateDynamicMaterialInstance(0);
+    for (int32 Slot = 1; Slot < GetMesh()->GetNumMaterials(); ++Slot)
+    {
+        GetMesh()->SetMaterial(Slot, GhostMaterial);
+    }
+}
+
+void AGuardCharacter::Burn(float DeltaSeconds)
+{
+    Health = FMath::Max(0.0f, Health - 25.0f * DeltaSeconds);
+    if (GhostMaterial)
+    {
+        GhostMaterial->SetScalarParameterValue(TEXT("Damage"), 1.0f - Health / 100.0f);
+    }
+    if (Health <= 0.0f)
+    {
+        GetCharacterMovement()->DisableMovement();
+        SetActorEnableCollision(false);
+        StateLabel->SetVisibility(false);
+    }
+}
+
+void AGuardCharacter::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+    if (UAnimSingleNodeInstance* Animation = GetMesh()->GetSingleNodeInstance())
+    {
+        Animation->SetBlendSpacePosition(FVector(0, GetVelocity().Size2D(), 0));
+    }
+
+    if (Health <= 0.0f)
+    {
+        Dissolve += DeltaSeconds / 1.4f;
+        if (GhostMaterial)
+        {
+            GhostMaterial->SetScalarParameterValue(TEXT("Dissolve"), Dissolve);
+        }
+        if (Dissolve >= 1.0f)
+        {
+            Destroy();
+        }
+    }
 }
 
 AGuardController::AGuardController()
@@ -84,7 +144,7 @@ void AGuardController::HearPlayer(AActor* Actor, FAIStimulus Stimulus)
 
 UBTService_GuardAwareness::UBTService_GuardAwareness()
 {
-    NodeName = TEXT("Update sight, hearing and suspicion");
+    NodeName = TEXT("Check sight, noise and light");
     Interval = 0.2f;
     RandomDeviation = 0.02f;
     bNotifyTick = true;
@@ -97,9 +157,9 @@ void UBTService_GuardAwareness::TickNode(UBehaviorTreeComponent& OwnerComp, uint
 
     AGuardController* Guard = Cast<AGuardController>(OwnerComp.GetAIOwner());
     AGuardCharacter* Character = Guard ? Cast<AGuardCharacter>(Guard->GetPawn()) : nullptr;
-    APawn* Player = UGameplayStatics::GetPlayerPawn(&OwnerComp, 0);
+    AHomeworkCharacter* Player = Cast<AHomeworkCharacter>(UGameplayStatics::GetPlayerPawn(&OwnerComp, 0));
     UBlackboardComponent* Board = OwnerComp.GetBlackboardComponent();
-    if (!Guard || !Character || !Player || !Board)
+    if (!Guard || !Character || !Player || !Board || Character->Health <= 0.0f)
     {
         return;
     }
@@ -107,13 +167,32 @@ void UBTService_GuardAwareness::TickNode(UBehaviorTreeComponent& OwnerComp, uint
     const float Now = Character->GetWorld()->GetTimeSeconds();
     const FVector ToPlayer = Player->GetActorLocation() - Character->GetActorLocation();
     const bool bWasChasing = Board->GetValueAsObject(TEXT("TargetActor")) != nullptr;
+    const bool bLit = Player->LightsUp(Character);
+    Board->SetValueAsBool(TEXT("InTorchLight"), bLit);
+    if (bLit)
+    {
+        Character->Burn(DeltaSeconds);
+    }
+
+    const FVector Home = Board->GetValueAsVector(TEXT("HomeLocation"));
+    const bool bAwayFromHome = FVector::Dist2D(Home, Character->GetActorLocation()) > 120.0f;
+    const bool bReturning = Player->bInSafeZone && bAwayFromHome
+        && (bWasChasing || Board->GetValueAsBool(TEXT("Investigating")) || Board->GetValueAsBool(TEXT("PlayerSafe")));
+    Board->SetValueAsBool(TEXT("PlayerSafe"), bReturning);
+
     const float SightRadius = bWasChasing ? 1800.0f : 1300.0f;
     const bool bInView = bWasChasing || FVector::DotProduct(
         Character->GetActorForwardVector(), ToPlayer.GetSafeNormal2D()) > 0.35f;
     const bool bVisible = ToPlayer.SizeSquared2D() <= FMath::Square(SightRadius)
         && bInView && Guard->LineOfSightTo(Player);
 
-    if (bVisible)
+    if (Player->bInSafeZone)
+    {
+        Board->ClearValue(TEXT("TargetActor"));
+        Guard->LastNoiseTime = -1000.0f;
+        Guard->Suspicion = 0.0f;
+    }
+    else if (bVisible || bLit)
     {
         Guard->LastSeenTime = Now;
         Guard->Suspicion = 1.0f;
@@ -133,7 +212,17 @@ void UBTService_GuardAwareness::TickNode(UBehaviorTreeComponent& OwnerComp, uint
     float Speed = 240.0f;
     FString State = TEXT("PATROL");
     FColor Color = FColor::Green;
-    if (bChasing)
+    if (bLit)
+    {
+        State = TEXT("FROZEN");
+        Color = FColor::Cyan;
+    }
+    else if (bReturning)
+    {
+        State = TEXT("RETURN");
+        Color = FColor::Orange;
+    }
+    else if (bChasing)
     {
         Speed = 600.0f;
         State = TEXT("CHASE");
@@ -148,7 +237,7 @@ void UBTService_GuardAwareness::TickNode(UBehaviorTreeComponent& OwnerComp, uint
 
     Character->GetCharacterMovement()->MaxWalkSpeed = Speed;
     Character->StateLabel->SetText(FText::FromString(FString::Printf(
-        TEXT("%s  %d%%"), *State, FMath::RoundToInt(Guard->Suspicion * 100))));
+        TEXT("%s  %d HP"), *State, FMath::CeilToInt(Character->Health))));
     Character->StateLabel->SetTextRenderColor(Color);
     if (APlayerCameraManager* Camera = UGameplayStatics::GetPlayerCameraManager(Character, 0))
     {
